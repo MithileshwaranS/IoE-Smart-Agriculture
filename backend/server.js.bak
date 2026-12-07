@@ -1,0 +1,528 @@
+import { promises as fsPromises } from "fs";
+import fs from "fs";
+import express from "express";
+import multer from "multer";
+import axios from "axios";
+import FormData from "form-data";
+import cors from "cors";
+import path from "path";
+import { fileURLToPath } from "url";
+import { dirname } from "path";
+import { createClient } from "@supabase/supabase-js";
+import dotenv from "dotenv";
+import { WebSocketServer } from "ws";
+import mqtt from "mqtt";
+import bcrypt from "bcrypt";
+import jwt from "jsonwebtoken";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+// Load environment variables
+dotenv.config();
+
+// Validate environment variables
+if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) {
+  throw new Error("Missing required environment variables for Supabase");
+}
+
+if (!process.env.GEOFENCE_SERVER_URL) {
+  throw new Error("Missing GEOFENCE_SERVER_URL environment variable");
+}
+
+// Initialize Supabase client
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_ANON_KEY
+);
+
+const GEOFENCE_SERVER_URL = process.env.GEOFENCE_SERVER_URL;
+const FLASK_SERVER_URL = process.env.FLASK_SERVER_URL;
+
+const authMiddleware = (req, res, next) => {
+  const token = req.headers.authorization?.split(" ")[1];
+
+  if (!token) return res.status(401).json({ error: "Unauthorized" });
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch {
+    res.status(403).json({ error: "Invalid token" });
+  }
+};
+
+// Add this after your other imports
+// Update with your Flask server URL
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+
+// Configure multer for file uploads
+const storage = multer.diskStorage({
+  destination: async (req, file, cb) => {
+    const uploadDir = "uploads/";
+    try {
+      await fsPromises.mkdir(uploadDir, { recursive: true });
+      cb(null, uploadDir);
+    } catch (error) {
+      cb(error);
+    }
+  },
+  filename: (req, file, cb) => {
+    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+    cb(null, `crop-${uniqueSuffix}${path.extname(file.originalname)}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: {
+    fileSize: 10 * 1024 * 1024, // 10MB limit
+  },
+  fileFilter: (req, file, cb) => {
+    file.mimetype.startsWith("image/")
+      ? cb(null, true)
+      : cb(new Error("Only image files are allowed!"), false);
+  },
+});
+
+app.get("/api/dashboard", authMiddleware, (req, res) => {
+  res.json({ message: "Welcome", user: req.user });
+});
+
+// Disease prediction endpoint
+app.post("/api/predict", upload.single("image"), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: "No image file provided" });
+    }
+
+    const cropType = req.body.cropType || "wheat"; // Get crop type from request, default to wheat
+    console.log("Received image for crop type:", cropType);
+    console.log("Received image:", req.file.filename);
+
+    const formData = new FormData();
+    formData.append("image", fs.createReadStream(req.file.path), {
+      filename: req.file.originalname,
+      contentType: req.file.mimetype,
+    });
+    formData.append("cropType", cropType);
+
+    const MLServerUrl =
+      process.env.ML_SERVER_URL || "http://mlserver:8001/predict";
+
+    try {
+      const response = await axios.post(MLServerUrl, formData, {
+        headers: {
+          ...formData.getHeaders(),
+        },
+        timeout: 30000,
+      });
+
+      await fsPromises.unlink(req.file.path);
+      res.json(response.data);
+    } catch (mlError) {
+      console.error("ML Server Error:", mlError.message);
+
+      await fsPromises.unlink(req.file.path);
+
+      const errorResponses = {
+        ECONNREFUSED: {
+          status: 503,
+          message: "ML prediction service is currently unavailable",
+          details: "Please ensure the Python ML server is running",
+        },
+        ENOTFOUND: {
+          status: 503,
+          message: "ML prediction service is currently unavailable",
+          details: "Please ensure the Python ML server is running",
+        },
+        ECONNABORTED: {
+          status: 408,
+          message: "Prediction request timed out",
+          details: "The ML server took too long to respond",
+        },
+      };
+
+      const errorResponse = errorResponses[mlError.code] || {
+        status: 500,
+        message: "Error processing prediction",
+        details: mlError.response?.data?.error || mlError.message,
+      };
+
+      return res.status(errorResponse.status).json({
+        error: errorResponse.message,
+        details: errorResponse.details,
+      });
+    }
+  } catch (error) {
+    console.error("Server Error:", error);
+
+    if (req.file) {
+      await fsPromises
+        .unlink(req.file.path)
+        .catch((err) => console.error("Error deleting file:", err));
+    }
+
+    res.status(500).json({
+      error: "Internal server error",
+      details: error.message,
+    });
+  }
+});
+
+// Health check endpoint
+app.get("/api/health", (req, res) => {
+  res.json({
+    status: "Server is running",
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Crop yield prediction endpoint
+app.post("/api/crop-yield/predict", async (req, res) => {
+  try {
+    const {
+      state,
+      district,
+      year,
+      season,
+      crop,
+      area,
+      rainfall_mm,
+      temperature_c,
+      humidity,
+      wind_speed,
+      solar_radiation,
+      soil_moisture,
+      n_avg,
+      p_avg,
+      k_avg,
+    } = req.body;
+
+    // Validate required fields
+    if (
+      !state ||
+      !district ||
+      !year ||
+      !season ||
+      !crop ||
+      area === undefined ||
+      rainfall_mm === undefined ||
+      temperature_c === undefined ||
+      humidity === undefined ||
+      wind_speed === undefined ||
+      solar_radiation === undefined ||
+      soil_moisture === undefined ||
+      n_avg === undefined ||
+      p_avg === undefined ||
+      k_avg === undefined
+    ) {
+      return res.status(400).json({
+        error: "Missing required fields",
+        details: "All fields are required for yield prediction",
+      });
+    }
+
+    // Prepare request payload
+    const payload = {
+      state: state.toLowerCase().trim(),
+      district: district.toLowerCase().trim(),
+      year: parseInt(year),
+      season: season.toLowerCase().trim(),
+      crop: crop.toLowerCase().trim(),
+      area: parseFloat(area),
+      rainfall_mm: parseFloat(rainfall_mm),
+      temperature_c: parseFloat(temperature_c),
+      humidity: parseFloat(humidity),
+      wind_speed: parseFloat(wind_speed),
+      solar_radiation: parseFloat(solar_radiation),
+      soil_moisture: parseFloat(soil_moisture),
+      n_avg: parseFloat(n_avg),
+      p_avg: parseFloat(p_avg),
+      k_avg: parseFloat(k_avg),
+    };
+
+    // Call Python ML service
+    const yieldServerUrl =
+      process.env.YIELD_SERVER_URL || "http://cropprediction:8002/predict";
+
+    try {
+      const response = await axios.post(yieldServerUrl, payload, {
+        headers: {
+          "Content-Type": "application/json",
+        },
+        timeout: 30000,
+      });
+
+      res.json(response.data);
+    } catch (mlError) {
+      console.error("Yield Prediction Server Error:", mlError.message);
+
+      const errorResponses = {
+        ECONNREFUSED: {
+          status: 503,
+          message: "Yield prediction service is currently unavailable",
+          details:
+            "Please ensure the Python yield prediction server is running on port 8002",
+        },
+        ENOTFOUND: {
+          status: 503,
+          message: "Yield prediction service is currently unavailable",
+          details:
+            "Please ensure the Python yield prediction server is running on port 8002",
+        },
+        ECONNABORTED: {
+          status: 408,
+          message: "Prediction request timed out",
+          details: "The yield prediction server took too long to respond",
+        },
+      };
+
+      const errorResponse = errorResponses[mlError.code] || {
+        status: 500,
+        message: "Error processing yield prediction",
+        details: mlError.response?.data?.error || mlError.message,
+      };
+
+      return res.status(errorResponse.status).json({
+        error: errorResponse.message,
+        details: errorResponse.details,
+      });
+    }
+  } catch (error) {
+    console.error("Server Error:", error);
+    res.status(500).json({
+      error: "Internal server error",
+      details: error.message,
+    });
+  }
+});
+
+// Error handling middleware
+app.use((error, req, res, next) => {
+  if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE") {
+    return res.status(400).json({
+      error: "File too large. Maximum size is 10MB.",
+    });
+  }
+
+  console.error("Unhandled error:", error);
+  res.status(500).json({ error: "Something went wrong!" });
+});
+
+let latestGeofence = null;
+
+// Update the geofence save endpoint
+const gpsServerUrl = `${GEOFENCE_SERVER_URL}/api/geofence/save`;
+
+app.post("/api/geofence/save", async (req, res) => {
+  try {
+    const { coordinates } = req.body;
+
+    // Validate input
+    if (!coordinates || !Array.isArray(coordinates)) {
+      return res.status(400).json({
+        error: "Invalid coordinates format. Expected array of coordinates.",
+      });
+    }
+
+    // Format data for Python server
+    const pythonPayload = {
+      coordinates: coordinates,
+    };
+
+    console.log("Sending to Python server:", pythonPayload);
+
+    try {
+      const response = await axios.post(gpsServerUrl, pythonPayload, {
+        headers: { "Content-Type": "application/json" },
+        timeout: 30000,
+      });
+
+      // Update local reference
+      latestGeofence = { coordinates };
+
+      res.json({
+        message: "Geofence saved successfully",
+        data: response.data,
+      });
+    } catch (networkError) {
+      console.error("Python Server Response:", {
+        status: networkError.response?.status,
+        data: networkError.response?.data,
+        message: networkError.message,
+      });
+
+      throw new Error(
+        `Python server error: ${
+          networkError.response?.data?.error || networkError.message
+        }`
+      );
+    }
+  } catch (error) {
+    console.error("Geofence save error:", error.message);
+    res.status(error.response?.status || 500).json({
+      error: "Failed to save geofence",
+      details: error.message,
+    });
+  }
+});
+
+app.get("/api/geofence/latest", (req, res) => {
+  if (!latestGeofence) {
+    return res.status(404).json({ error: "No geofence saved yet" });
+  }
+  res.json(latestGeofence);
+});
+
+import bcrypt from "bcrypt";
+import jwt from "jsonwebtoken";
+
+app.post("/api/login", async (req, res) => {
+  const { email, password } = req.body;
+
+  // 1. Validate input
+  if (!email || !password) {
+    return res.status(400).json({ error: "Email and password are required" });
+  }
+
+  try {
+    // 2. Fetch user from DB
+    const { data: users, error } = await supabase
+      .from("users")
+      .select("id, first_name, email, password_hash, role")
+      .eq("email", email)
+      .limit(1);
+
+    if (error || users.length === 0) {
+      return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    const user = users[0];
+
+    // 3. Compare password
+    const isMatch = await bcrypt.compare(password, user.password_hash);
+
+    if (!isMatch) {
+      return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    // 4. Generate JWT
+    const token = jwt.sign(
+      {
+        id: user.id,
+        role: user.role,
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: "1d" }
+    );
+
+    // 5. Send response
+    res.status(200).json({
+      message: "Login successful",
+      token,
+      user: {
+        id: user.id,
+        firstName: user.first_name,
+        email: user.email,
+        role: user.role,
+      },
+    });
+  } catch (err) {
+    console.error("Login error:", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+app.post("/api/register", async (req, res) => {
+  const { firstName, email, password, role } = req.body;
+
+  if (!firstName || !email || !password) {
+    return res.status(400).json({ error: "All fields are required" });
+  }
+
+  try {
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    const { error } = await supabase.from("users").insert([
+      {
+        first_name: firstName,
+        email,
+        password_hash: passwordHash,
+        role,
+      },
+    ]);
+
+    if (error) {
+      return res.status(400).json({ error: "User already exists" });
+    }
+
+    res.status(201).json({ message: "Account created successfully" });
+  } catch (err) {
+    console.error("Register error:", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+const server = app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Server running on port ${PORT}`);
+  console.log(`Health check: http://0.0.0.0:${PORT}/api/health`);
+});
+
+// WebSocket Server for MQTT Bridge
+const wss = new WebSocketServer({ server, path: "/mqtt" });
+
+// MQTT Client for bridging
+const mqttClient = mqtt.connect(
+  process.env.MQTT_BROKER_URL || "mqtt://localhost:1883",
+  {
+    clientId: `bridge_${Math.random().toString(16).substr(2, 8)}`,
+    reconnectPeriod: 5000,
+  }
+);
+
+mqttClient.on("connect", () => {
+  console.log("MQTT Bridge: Connected to MQTT broker");
+  mqttClient.subscribe("environment/data", (err) => {
+    if (err) {
+      console.error("MQTT Bridge: Subscription error:", err);
+    } else {
+      console.log("MQTT Bridge: Subscribed to environment/data");
+    }
+  });
+});
+
+mqttClient.on("message", (topic, message) => {
+  // Broadcast MQTT message to all connected WebSocket clients
+  const data = message.toString();
+  wss.clients.forEach((client) => {
+    if (client.readyState === 1) {
+      // WebSocket.OPEN
+      client.send(data);
+    }
+  });
+});
+
+mqttClient.on("error", (error) => {
+  console.error("MQTT Bridge: Error:", error);
+});
+
+// WebSocket connection handler
+wss.on("connection", (ws) => {
+  console.log("MQTT Bridge: WebSocket client connected");
+
+  ws.on("close", () => {
+    console.log("MQTT Bridge: WebSocket client disconnected");
+  });
+
+  ws.on("error", (error) => {
+    console.error("MQTT Bridge: WebSocket error:", error);
+  });
+});

@@ -1,0 +1,90 @@
+version: "3.9"
+
+services:
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "3001:3001"
+    env_file:
+      - ./backend/.env          # loads SUPABASE_URL, JWT_SECRET, MQTT_BROKER_URL etc.
+    environment:                # overrides inter-service URLs for Docker container networking
+      MQTT_HOST: host.docker.internal
+      MQTT_BROKER_URL: mqtt://host.docker.internal:1883
+      ML_SERVER_URL: http://mlserver:8001/predict
+      YIELD_SERVER_URL: http://cropprediction:8002/predict
+      FLASK_SERVER_URL: http://geofence:8000
+      GEOFENCE_SERVER_URL: http://geofence:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - uploads_data:/app/uploads
+    depends_on:
+      mlserver:
+        condition: service_healthy
+      cropprediction:
+        condition: service_healthy
+      geofence:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3001/health', r => process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  mlserver:
+    build:
+      context: ./backend/model/cropDisease
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/docs', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s        # PyTorch model loading can take time
+    restart: unless-stopped
+
+  cropprediction:
+    build:
+      context: ./backend/model/cropYield
+    ports:
+      - "8002:8002"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/docs', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  geofence:
+    build:
+      context: ./backend/gps
+    ports:
+      - "8000:8000"
+    volumes:
+      - geofence_data:/app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/geofence', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+volumes:
+  uploads_data:
+  geofence_data:
