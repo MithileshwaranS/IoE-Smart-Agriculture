@@ -7,6 +7,9 @@ WORKDIR /app
 # Copy dependency file first (for caching)
 COPY requirements.txt .
 
+# CPU-only PyTorch first, so pip does not pull several GB of GPU libraries
+RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+
 # Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
