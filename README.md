@@ -1,177 +1,368 @@
 # IoE Smart Agriculture Platform
 
-Final year project: IoT sensor monitoring, ML crop disease and yield prediction, GPS geofencing, a crop marketplace with auctions, and sales records on the Ethereum Sepolia testnet.
+A final year project that brings farm monitoring, crop intelligence and crop selling into one web app:
+
+- reads **field sensors** and a **GPS tracker** over MQTT
+- detects **crop diseases** from leaf photos and predicts **crop yield** with trained ML models
+- lets farmers **sell crops** through a marketplace and auctions
+- records sales on the **Ethereum Sepolia** test blockchain
+
+## Contents
+
+1. [Features](#features)
+2. [How it works](#how-it-works)
+3. [Quick start](#quick-start)
+4. [Using the app](#using-the-app)
+5. [Test without hardware](#test-without-hardware)
+6. [Run without Docker](#run-without-docker)
+7. [ESP32 devices](#esp32-devices)
+8. [Blockchain](#blockchain)
+9. [Reference](#reference)
+10. [Troubleshooting](#troubleshooting)
+11. [Known limitations](#known-limitations)
 
 ## Features
 
-| Feature | What it does | Route |
+| Feature | What it does | Page |
 |---|---|---|
-| Sensor readings | Temperature, humidity, soil moisture and motor state over MQTT; link devices | `/sensor-readings` |
-| Water level | Water level view | `/water-level` |
-| Crop disease prediction | Rice, corn and wheat leaf images (MobileViT, PyTorch) | `/crop-disease-prediction` |
-| Crop yield prediction | CatBoost model with NASA POWER weather data | `/crop-prediction` |
-| Geofencing | Draw a boundary and see whether a GPS tracker is inside it | `/geofence-map` |
-| Marketplace | Farmers list crops, buyers purchase | `/marketplace`, `/buyer-dashboard` |
-| Auctions | Create auctions and bid | `/auction-listing`, `/auction-management` |
-| Blockchain sales | On-chain sale records via MetaMask | `/blockchain-sales` |
+| Sensor readings | Live temperature, humidity, soil moisture and motor state; link devices | `/sensor-readings` |
+| Geofence | Draw a farm boundary and see whether the GPS tracker is inside it | `/geofence-map` |
+| Disease prediction | Upload a rice, corn or wheat leaf photo to get a diagnosis and treatment | `/crop-disease-prediction` |
+| Yield prediction | Estimates tons per hectare from location, season, soil and NASA weather data | `/crop-prediction` |
+| Marketplace | Farmers list crops at a fixed price, buyers purchase | `/marketplace` |
+| Auctions | Farmers open timed auctions, buyers bid, farmers accept or reject | `/auction-listing`, `/auction-management` |
+| Purchases | A buyer's purchase history | `/buyer-dashboard` |
+| On-chain sales | Create, bid on and confirm sales through MetaMask | `/blockchain-sales` |
+| Water level | Demo screen with fixed sample values | `/water-level` |
 
-## Architecture
+There are two account types, **farmer** and **buyer**. Buyers get a shorter menu.
 
-```
-ESP32 sensors / GPS --MQTT--> Mosquitto (1883)
-                                  |
-Browser (React, :80) <--HTTP/WS--> Express backend (:3001) <--> Supabase (PostgreSQL)
-        |                           |-- Disease model, FastAPI (:8001)
-        |-- MetaMask --> Sepolia    |-- Yield model, FastAPI   (:8002)
-                                    '-- Geofence, Flask        (:8000)
-```
+## How it works
 
-## Project layout
-
-```
-frontend/             React 18 + Vite + Tailwind (served by nginx in Docker)
-backend/server.js     Express API and MQTT-to-WebSocket bridge
-backend/schema/       SQL for Supabase
-backend/model/        cropDisease and cropYield services with trained weights
-backend/gps/          Geofence server and GPS test scripts
-backend/data/         Sample sensor data and mqtt.py (sensor simulator)
-IotBroker/edge.py     Optional edge logger: MQTT -> CSV and Supabase
-firmware/             ESP32 sketch that generates the device key pair
-data_preprocessing/   Image dataset and augmentation script
-PredictionRecord.sol  Smart contract
-docker-compose.yml    Runs the five application services
+```mermaid
+flowchart LR
+  ESP[ESP32 sensors and GPS] -- MQTT 1883 --> MQ[Mosquitto broker]
+  MQ --> API[Express backend :3001]
+  UI[React app :80] -- HTTP and WebSocket --> API
+  UI -- reads sensor history --> DB[(Supabase PostgreSQL)]
+  API --> DB
+  API --> DIS[Disease model :8001]
+  API --> YLD[Yield model :8002]
+  API --> NASA[NASA POWER weather]
+  UI -- MetaMask --> ETH[Sepolia smart contract]
 ```
 
-## Setup with Docker (recommended)
+- **Sensors:** the backend subscribes to MQTT, saves each reading to the `telemetry` table and forwards it to the browser over the `/mqtt` WebSocket.
+- **Geofence:** the browser saves the boundary through the backend. The backend checks each GPS message against it and pushes "inside" or "outside" to the browser.
+- **Predictions:** the backend forwards requests to two small Python (FastAPI) services.
+- **Blockchain:** the browser talks to the contract directly. The backend is not involved.
 
-You need: Git, Docker Desktop, a free [Supabase](https://supabase.com) project, and a Mosquitto MQTT broker for live sensor data.
+There is also a Flask geofence service on port 8000. Docker starts it, but the web app does not currently call it.
 
-### 1. Clone
+### Tech stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | React 18, Vite, Tailwind CSS, Leaflet, Chart.js, ethers v6 |
+| Backend | Node.js 20, Express 5, `ws`, `mqtt` |
+| Database | Supabase (PostgreSQL) |
+| ML | PyTorch + timm (MobileViT-XXS), CatBoost, FastAPI |
+| Blockchain | Solidity 0.8.21, Sepolia |
+| Deployment | Docker Compose, nginx |
+
+## Quick start
+
+Takes about 15 minutes, mostly waiting for the first build.
+
+### What you need
+
+| Tool | Check it | Get it |
+|---|---|---|
+| Git | `git --version` | https://git-scm.com |
+| Docker Desktop (running) | `docker compose version` | https://docs.docker.com/get-docker/ |
+| Mosquitto (MQTT broker) | `mosquitto -h` | `brew install mosquitto` (macOS), `sudo apt install mosquitto mosquitto-clients` (Ubuntu), https://mosquitto.org/download (Windows) |
+| A database | | Supabase cloud, or local (needs Node.js 20) |
+
+Ports 80, 1883, 3001, 8000, 8001 and 8002 must be free.
+
+### Step 1: Clone
 
 ```bash
 git clone https://github.com/MithileshwaranS/IoE-Smart-Agriculture.git
 cd IoE-Smart-Agriculture
 ```
 
-### 2. Create the database
-
-In Supabase, open **SQL Editor** and run these two files in order:
-
-1. `backend/schema/base_schema.sql`
-2. `backend/schema/auction_schema.sql`
-
-The app talks to Supabase with the anon key and has no Row Level Security policies, so RLS must be **off** for these tables. That means anyone with your anon key can read and write them. Use a throwaway project with demo data only.
-
-### 3. Add environment files
+### Step 2: Create the environment files
 
 ```bash
 cp backend/.env.example backend/.env
 cp frontend/.env.example frontend/.env
 ```
 
-Put your Supabase **Project URL** and **anon key** in both files. Never put the `service_role` or secret key in the frontend file.
+### Step 3: Set up the database
 
-### 4. Start the MQTT broker (on the host machine)
+Pick **one** option.
+
+<details open>
+<summary><b>Option A: Supabase cloud (simplest)</b></summary>
+
+1. Create a free project at https://supabase.com.
+2. Open **SQL Editor** and run `backend/schema/base_schema.sql`, then `backend/schema/auction_schema.sql`. The order matters.
+3. From **Project Settings → API**, copy the Project URL and the **anon** key into:
+
+| File | Variables |
+|---|---|
+| `backend/.env` | `SUPABASE_URL`, `SUPABASE_ANON_KEY` |
+| `frontend/.env` | `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` |
+
+</details>
+
+<details>
+<summary><b>Option B: Local Supabase in Docker (no account needed)</b></summary>
+
+Run these from the project root:
 
 ```bash
-# macOS: brew install mosquitto     Ubuntu: sudo apt install mosquitto
+mkdir ../local-db && cd ../local-db
+npx supabase init
+mkdir -p supabase/migrations
+cp ../IoE-Smart-Agriculture/backend/schema/base_schema.sql    supabase/migrations/20260101000000_base.sql
+cp ../IoE-Smart-Agriculture/backend/schema/auction_schema.sql supabase/migrations/20260101000001_auction.sql
+npx supabase start
+npx supabase status -o env     # shows ANON_KEY
+cd ../IoE-Smart-Agriculture
+```
+
+Then set:
+
+| File | URL | Key |
+|---|---|---|
+| `backend/.env` | `SUPABASE_URL=http://host.docker.internal:54321` | `SUPABASE_ANON_KEY=<ANON_KEY>` |
+| `frontend/.env` | `VITE_SUPABASE_URL=http://localhost:54321` | `VITE_SUPABASE_ANON_KEY=<ANON_KEY>` |
+
+If you run the backend without Docker, use `http://localhost:54321` in `backend/.env` too.
+
+</details>
+
+> **Security:** the app uses the anon key and has no Row Level Security policies, so anyone with that key can read and write the tables. Use demo data only. Never put the `service_role` or secret key in `frontend/.env`.
+
+### Step 4: Start the MQTT broker
+
+In a separate terminal, and leave it running:
+
+```bash
 printf 'listener 1883\nallow_anonymous true\n' > mosquitto.conf
 mosquitto -c mosquitto.conf -v
 ```
 
-This accepts unauthenticated connections, so run it only on a trusted network.
+This allows connections without a password, so use it on a trusted network only. If the port is busy, a Mosquitto service may already be running; stop it first.
 
-### 5. Build and run
+### Step 5: Build and run
 
 ```bash
 docker compose up --build
 ```
 
-The first build downloads PyTorch and takes a while. Then open **http://localhost** and register a farmer or buyer account.
+The first build is slow because it downloads PyTorch. It is ready when `docker compose ps` shows the services as **healthy**.
 
-Stop with `docker compose down`.
+### Step 6: Open it
 
-### 6. Send test sensor data (no hardware needed)
+Go to **http://localhost**, choose **farmer** or **buyer**, register, and log in.
 
-From the project root, in a new terminal:
+To stop: `docker compose down` (add `-v` to also delete uploads and saved data in Docker volumes).
 
-```bash
-python3 -m venv venv && source venv/bin/activate
-pip install pandas paho-mqtt
-python backend/data/mqtt.py
-```
+## Using the app
 
-The simulator publishes dataset columns to `environment/data`, whose names differ from the live sensor fields. To fill the Sensor Readings page, publish a message in the backend's format:
+A walkthrough that shows most features. Use a normal window for the farmer and a private window for the buyer.
+
+1. **Farmer:** open **Create Auction** and start an auction.
+2. **Buyer:** open **Auction Listing** and place a bid. Refresh to see changes.
+3. **Farmer:** accept the bid.
+4. **Farmer:** add a crop in **Marketplace**. **Buyer:** buy some, then check **My Purchases**.
+5. **Farmer:** open **Disease Prediction**, pick a crop and upload a leaf photo. Sample corn images are in `data_preprocessing/data/`.
+6. **Farmer:** open **Crop Yield Prediction**, choose state, district, season and crop, then predict.
+7. **Farmer:** open **Sensor Readings** and **Geo Fence**, then send the test messages below.
+
+## Test without hardware
+
+**Sensor reading** (appears on Sensor Readings):
 
 ```bash
 mosquitto_pub -t environment/data -m '{"node_id":"node1","temp":28.5,"hum":70,"soil_pct":45,"soil_raw":2100,"motor":"OFF"}'
 ```
 
-## Setup without Docker
-
-Do steps 1 to 4 above. You need Node.js 20 and Python 3.10. Run each block in its own terminal, starting from the project root.
+**GPS position** (save a boundary on the Geo Fence page first and keep the page open):
 
 ```bash
-# Backend
+mosquitto_pub -t esp32/gps -m '{"lat":11.05,"lng":76.95}'
+```
+
+Change the numbers to a point inside or outside your boundary.
+
+`backend/data/mqtt.py` publishes random rows from a dataset every 10 seconds. Its column names differ from the fields above, so the live pages do not display its values.
+
+## Run without Docker
+
+Useful while editing code. You need Node.js 20 and Python 3.10, plus steps 1 to 4 above. Run each block in its own terminal from the project root.
+
+```bash
+# Backend: http://localhost:3001
 cd backend && npm install && node server.js
-
-# Frontend -> http://localhost:5173
+```
+```bash
+# Frontend with hot reload: http://localhost:5173
 cd frontend && npm install && npm run dev
-
-# Disease model (:8001)
+```
+```bash
+# Disease model: port 8001
 cd backend/model/cropDisease && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt && python diseasePrediction.py
-
-# Yield model (:8002)
+```
+```bash
+# Yield model: port 8002
 cd backend/model/cropYield && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt && python cropYieldService.py
-
-# Geofence server (:8000)
+```
+```bash
+# Optional Flask geofence service: port 8000
 cd backend/gps && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt && python geofence_server.py
 ```
 
 On Windows, activate with `venv\Scripts\activate`.
 
-## ESP32 devices (optional)
+## ESP32 devices
 
-1. Flash `firmware/esp32_keygen/esp32_keygen.ino` and open the serial monitor at 115200 baud. It prints the hardware ID and generates a P-256 key pair. It also prints the private key, so remove that before real use.
-2. Add a bootstrap token for the device in Supabase:
+The repository has the **key generation** sketch only. Firmware that reads sensors or GPS and publishes to MQTT is not included.
+
+1. Flash `firmware/esp32_keygen/esp32_keygen.ino` and open the serial monitor at 115200 baud. Note the hardware ID. The sketch creates a P-256 key pair and prints both keys, so remove the private key printing before real use.
+2. Allow the device to register by adding a one-time token in Supabase:
    ```sql
    insert into bootstrap_tokens (token, hw_id, device_type, expires_at)
    values ('choose-a-token', 'YOUR_HW_ID', 'sensor', now() + interval '7 days');
    ```
-3. The device registers with `POST /api/registerDevice` (`hw_id`, `pubkey`, `ts`, `signature`, `bootstrap_token`). The sensor and GPS publishing firmware is not included in this repository.
-4. Set `MQTT_HOST` to your computer's LAN IP, so devices can reach the broker. With Docker, change it under `environment:` in `docker-compose.yml`.
-
-MQTT topics: `environment/data` (sensors) and `esp32/gps` (tracker).
+   `device_type` is `sensor` or `gps`.
+3. The device calls `POST /api/registerDevice` with `hw_id`, `pubkey`, `ts` (Unix seconds, within 5 minutes), `bootstrap_token` and `signature` (base64 DER ECDSA-SHA256 of `hw_id|pubkey|ts`). The reply has the device ID and the MQTT server, port and topic.
+4. On **Sensor Readings**, register the hardware ID to link it to your account.
+5. Set `MQTT_HOST` to your computer's LAN IP so devices can reach the broker. With Docker, change it under `environment:` in `docker-compose.yml`.
 
 ## Blockchain
 
-Install MetaMask, switch to **Sepolia**, and get test ETH from a faucet. The contract address is set in `frontend/src/blockchain/blockchain.js` (`0x011c3f24343bC0A65F9064653A906b16D587b22f`). To use your own, deploy `PredictionRecord.sol` (for example with Remix), then update that address and `frontend/src/blockchain/PredictionRecord.json`.
+1. Install [MetaMask](https://metamask.io) and switch to the **Sepolia** test network.
+2. Get free test ETH from a Sepolia faucet to pay gas.
+3. Open **On-Chain Sales** and connect your wallet.
+4. A farmer creates a sale, a buyer (with a different wallet) bids, and the farmer confirms.
 
-## Ports
+Deployed contract: `0x011c3f24343bC0A65F9064653A906b16D587b22f`
 
-| Service | Port |
+| Function | Does | Rule enforced by the contract |
+|---|---|---|
+| `createSale(batchId, quantity, basePrice)` | New sale | none |
+| `placeBid(saleId, amount)` | Bid | higher than the current bid, sale not confirmed |
+| `confirmSale(saleId)` | Close the sale | only the farmer who created it |
+| `getSale(saleId)`, `getTotalSales()` | Read | none |
+
+Bids are recorded numbers. **No money or ETH changes hands** apart from gas.
+
+To use your own contract, deploy `PredictionRecord.sol` (for example with [Remix](https://remix.ethereum.org)), then update the address in `frontend/src/blockchain/blockchain.js` and the ABI in `frontend/src/blockchain/PredictionRecord.json`.
+
+## Reference
+
+### Project layout
+
+```
+frontend/src/pages/        One file per screen
+frontend/src/components/   Shared UI, wallet and sale components
+frontend/src/blockchain/   Contract address, ABI, wallet connection
+backend/server.js          All API routes and the MQTT-to-WebSocket bridge
+backend/schema/            Database SQL
+backend/model/             Disease and yield services with trained weights
+backend/gps/               Flask geofence service and GPS test scripts
+backend/data/              Datasets and a sensor simulator
+IotBroker/edge.py          Optional logger: MQTT to CSV and Supabase
+firmware/                  ESP32 key generation sketch
+data_preprocessing/        Leaf image dataset and balancing script
+PredictionRecord.sol       Smart contract
+docker-compose.yml         Runs the five services
+```
+
+### Environment variables
+
+| Variable | File | Meaning |
+|---|---|---|
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY` | backend | Database (required) |
+| `PORT` | backend | API port, default 3001 |
+| `MQTT_BROKER_URL` | backend | Broker the backend connects to |
+| `MQTT_HOST`, `MQTT_PORT` | backend | Broker address given to devices |
+| `ML_SERVER_URL`, `YIELD_SERVER_URL` | backend | Full URL ending in `/predict` |
+| `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` | frontend | Database (required) |
+| `VITE_API_BASE_URL`, `VITE_WS_BASE_URL` | frontend | Optional backend address override |
+
+Docker Compose overrides the MQTT and model URLs. Frontend variables are fixed at build time, so rebuild after changing them.
+
+### Ports
+
+| Service (Compose name) | Port |
 |---|---|
-| Frontend (Docker / dev) | 80 / 5173 |
-| Backend | 3001 |
-| Geofence | 8000 |
-| Disease model | 8001 |
-| Yield model | 8002 |
-| MQTT | 1883 |
+| `frontend` (dev server: 5173) | 80 |
+| `backend` | 3001 |
+| `geofence` | 8000 |
+| `mlserver` | 8001 |
+| `cropprediction` | 8002 |
+| Mosquitto (runs on the host) | 1883 |
+
+### Main API routes
+
+All on port 3001. "Auth" means the header `Authorization: Bearer <user id>`.
+
+| Route | Auth |
+|---|---|
+| `POST /api/register`, `POST /api/login` | no |
+| `GET /api/profile` | yes |
+| `POST /api/predict` (form fields `image`, `cropType`) | no |
+| `POST /api/crop-yield/predict` | no |
+| `GET /api/nasa-power/monthly-point` | no |
+| `GET /api/marketplace/listings` | no |
+| `POST/PUT/DELETE /api/marketplace/listings`, `POST /api/marketplace/purchase` | yes |
+| `GET /api/auctions`, `GET /api/auctions/:id` | no |
+| `POST /api/auctions`, `POST /api/bids` | yes |
+| `POST /api/auctions/:auctionId/accept-bid` or `reject-bid` | yes |
+| `POST /api/geofence/save`, `GET /api/geofence/latest` | no |
+| `POST /api/devices/add`, `GET /api/devices/my`, `DELETE /api/devices/disconnect` | no |
+| `GET /health` | no |
+
+### ML models
+
+| File | Used for | Output |
+|---|---|---|
+| `mobilevit_rice2.pth` | Rice | Bacterial leaf blight, brown spot, leaf blast, leaf scald, healthy, unclassified |
+| `mobilevit_corn1.pth` | Corn | Blight, common rust, gray leaf spot, healthy, unclassified |
+| `mobilevit_wheat.pth` | Wheat | Brown rust, loose smut, septoria, yellow rust, healthy, unknown |
+| `crop_yield_catboost.cbm` | Yield | Tons per hectare |
+| `mobilevit_rice3.pth`, `catboost_yield_model_v2.cbm` | Not loaded | Spare versions |
+
+Low-confidence images are reported as unclassified. Only corn images are included in the repository.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| Backend exits with "Missing required environment variables" | Fill in `backend/.env` |
-| Blank frontend page | Fill in `frontend/.env`, then rebuild: `docker compose up --build frontend` |
-| Register or login fails | Run `base_schema.sql` and check that RLS is off |
-| No live sensor data | Check Mosquitto is running with `listener 1883` |
-| Port already in use | `lsof -i :80` (or the port), then stop that process |
+| `port is already allocated` | Find it with `lsof -i :80` (use the port in the error) and stop that process |
+| Backend exits: "Missing required environment variables" | Fill in `backend/.env` |
+| Blank page | Fill in `frontend/.env`, then `docker compose up --build frontend` |
+| Register or login fails | Check both SQL files ran; see `docker compose logs backend` |
+| `permission denied` or "row-level security" errors | In Supabase, turn RLS off for the project tables, and run `grant all on all tables in schema public to anon;` |
+| Cloud project address stops resolving | Free Supabase projects pause when idle; restore it in the dashboard |
+| No live sensor data | Mosquitto must run with `listener 1883`; backend logs should say "Connected to MQTT broker" |
+| Disease prediction fails right after start | Wait for `mlserver` to be healthy |
+| Wallet shows no sales | Switch MetaMask to Sepolia |
+
+Logs: `docker compose logs -f <service>`.
 
 ## Known limitations
 
-This is an academic prototype. Do not expose it to the internet.
+This is an academic prototype. **Do not expose it to the internet.**
 
-- After login, the user's ID is used as the access token. There are no signed sessions.
-- Some device and geofence endpoints require no authentication.
-- Auction pages do not receive live push updates: `backend/services/auctionWebSocketManager.js` is not connected to `server.js`.
+- The user's ID is the access token. There are no signed sessions or expiry.
+- Prediction, geofence and device routes need no authentication.
+- Auction pages have no live push updates; `backend/services/auctionWebSocketManager.js` is not connected.
+- `backend/routes/` is not used; all routes are in `server.js`.
+- Water level values are fixed samples, and the water control page is not linked.
+- There are no automated tests.
