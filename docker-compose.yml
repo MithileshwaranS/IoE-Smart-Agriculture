@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   frontend:
     build:
@@ -78,7 +76,7 @@ services:
     volumes:
       - geofence_data:/app
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/geofence', timeout=5)"]
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8000), 5)"]
       interval: 15s
       timeout: 5s
       retries: 3
